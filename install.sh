@@ -31,6 +31,7 @@ SPECS = [
     ("SessionStart", None,                  "fable_profile_inject.py"),
     ("PreToolUse",   "Agent|Task|Workflow", "fable_spawn_guard.py"),
     ("PostToolUse",  "Bash",                "fable_fail_streak.py"),
+    ("PostToolUse",  "Bash",                "fable_evidence_log.py"),
     ("Stop",         None,                   "fable_close_guard.py"),
 ]
 NAMES = {fname for _, _, fname in SPECS}

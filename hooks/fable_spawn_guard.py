@@ -28,8 +28,29 @@ import sys
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 from _fable_common import (  # noqa: E402
     read_hook_input, start_dir, find_fable_dir, ledger_path, parse_ledger,
-    model_tier, load_session_model,
+    model_tier, load_session_model, read_mode,
 )
+
+# Judgment-stage tags: the few places where capability is worth buying.
+# A spawn whose payload carries [FABLE:PLAN]/[FABLE:VERIFY]/[FABLE:JUDGE]
+# may go ONE tier above the session model (spec-writing, spec review and
+# verification are the judgment bottleneck; execution stays capped). The
+# tag is deliberate and lands in the transcript, so every escalation is a
+# visible, auditable act. FABLE_JUDGMENT_ESCALATION=off restores the
+# strict ceiling.
+_JUDGMENT_TAG_RE = re.compile(r"\[FABLE:(PLAN|VERIFY|JUDGE)\]", re.IGNORECASE)
+
+
+def judgment_tags(tool_input):
+    """Set of judgment-stage tags present in the spawn payload."""
+    if not isinstance(tool_input, dict):
+        return set()
+    tags = set()
+    for key in ("prompt", "script", "description"):
+        v = tool_input.get(key)
+        if isinstance(v, str):
+            tags.update(t.upper() for t in _JUDGMENT_TAG_RE.findall(v))
+    return tags
 
 
 def payload_len(tool_name, tool_input):
@@ -88,25 +109,49 @@ def main():
     if not fable_dir:
         return 0  # project not opted in -> inert
 
+    tags = judgment_tags(tool_input)
+
     # Model ceiling — checked before all exemptions: even a small spawn or a
-    # fork must not request a model stronger than the session's.
+    # fork must not request a model stronger than the session's. Exception:
+    # a judgment-tagged spawn (PLAN/VERIFY/JUDGE) may go ONE tier up — spend
+    # capability where judgment is needed, keep execution capped.
     if os.environ.get("FABLE_ESCALATION", "auto").lower() != "on":
         sess_model = load_session_model(data.get("session_id"))
         sess_tier = model_tier(sess_model)
         req = requested_tier(tool_name, tool_input)
-        if sess_tier is not None and req is not None and req[0] > sess_tier:
+        ceiling = sess_tier
+        if (ceiling is not None and tags and
+                os.environ.get("FABLE_JUDGMENT_ESCALATION",
+                               "auto").lower() != "off"):
+            ceiling = sess_tier + 1
+        if sess_tier is not None and req is not None and req[0] > ceiling:
+            extra = (" (its [FABLE:%s] tag already grants one tier above "
+                     "the session model — more than one is never allowed)"
+                     % sorted(tags)[0]) if tags else (
+                     ". For a plan/verify/judge stage, tag the payload "
+                     "[FABLE:PLAN]/[FABLE:VERIFY]/[FABLE:JUDGE] to allow "
+                     "ONE tier up — judgment stages are where capability "
+                     "pays; execution stays capped")
             sys.stderr.write(
                 "[fable-mode] BLOCKED: this spawn requests model '%s', which is "
-                "STRONGER than the session model '%s'. fable-mode's purpose is "
-                "Fable-5-grade results WITHOUT reaching upward — the escalation "
-                "ceiling is the session model. Omit the model param to inherit, "
-                "or pull the card back inline. Set FABLE_ESCALATION=on only if "
-                "upward deferral is genuinely intended.\n" % (req[1], sess_model)
+                "above the allowed ceiling for session model '%s'%s. Omit the "
+                "model param to inherit, or pull the card back inline. Set "
+                "FABLE_ESCALATION=on only if unrestricted upward deferral is "
+                "genuinely intended.\n" % (req[1], sess_model, extra)
             )
             return 2
 
     if is_fork(tool_input):
         return 0  # forks inherit full context; exempt from the spec tax
+
+    if tags & {"VERIFY", "JUDGE"}:
+        # Fresh-eyes verification is never the thing the design gate protects
+        # against (the gate exists to stop unplanned *implementation* fan-out)
+        # — and it must stay possible when all cards are already closed.
+        return 0
+
+    if read_mode(ledger_path(fable_dir)) == "light":
+        return 0  # light round: ceremony off, ceiling stayed active above
 
     try:
         threshold = int(os.environ.get("FABLE_SPAWN_MIN_CHARS", "1500"))
